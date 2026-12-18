@@ -319,6 +319,9 @@ pub(crate) struct Preparation {
     /// child's input closes at launch and a stdin frame with data kills the group:
     /// whoever says "null" sends nothing afterwards (the window's notice was not shown).
     pub(crate) null_stdin: bool,
+    /// `ward ssh --sudo`: the password the daemon types at the `sudo` prompt and the
+    /// session's marker ([`crate::sudo`]). Never with a pty.
+    pub(crate) sudo: Option<crate::sudo::SudoFeed>,
 }
 
 /// The registry of the `ward run` and `ward ssh` in progress and the lock count from
@@ -631,6 +634,7 @@ impl Daemon {
             agent: None,
             lock: Some(lock),
             null_stdin: x.stdin_kind == StdinKind::Null,
+            sudo: None,
         })
     }
 }
@@ -682,10 +686,12 @@ fn read_output(
     cli: Cli,
     stop: Arc<AtomicBool>,
     ready: mpsc::Sender<()>,
+    mut watch: Option<Watch>,
 ) {
     let mut m = mask.stream();
     let mut buf = Zeroizing::new(vec![0u8; BATCH]);
     let mut out = Zeroizing::new(Vec::with_capacity(BATCH + BATCH / 4));
+    let mut filtered = Zeroizing::new(Vec::with_capacity(BATCH));
     let mut cli_ok = true;
     loop {
         match child::ready_to_read(&f, READ_STEP_MS) {
@@ -695,8 +701,37 @@ fn read_output(
         }
         let (n, end) = read_batch(&mut f, &mut buf);
         if n > 0 {
-            m.mask(&buf[..n], &mut out);
+            let mut refused = false;
+            match &mut watch {
+                None => m.mask(&buf[..n], &mut out),
+                Some(Watch::Stdout(gate)) => {
+                    gate.give_up();
+                    m.mask(&buf[..n], &mut out);
+                }
+                Some(Watch::Stderr {
+                    gate,
+                    filter,
+                    group,
+                }) => {
+                    let prompts = filter.feed(&buf[..n], &mut filtered);
+                    for _ in 0..prompts {
+                        if gate.prompt() {
+                            refused = true;
+                        }
+                    }
+                    if refused {
+                        warning!("ssh: o sudo pediu a senha de novo; o grupo do comando foi morto");
+                        group.kill_with_child_sessions();
+                    }
+                    m.mask(&filtered, &mut out);
+                    zeroize::Zeroize::zeroize(&mut *filtered);
+                    filtered.clear();
+                }
+            }
             zeroize::Zeroize::zeroize(&mut buf[..n]);
+            if refused {
+                out.extend_from_slice(crate::sudo::MSG_REFUSED);
+            }
             if cli_ok {
                 cli_ok = cli.send_output(stream, &mut out);
             } else {
@@ -707,12 +742,35 @@ fn read_output(
             break;
         }
     }
+    match &mut watch {
+        None => {}
+        Some(Watch::Stdout(gate)) => gate.give_up(),
+        Some(Watch::Stderr { gate, filter, .. }) => {
+            gate.give_up();
+            filter.finish(&mut filtered);
+            m.mask(&filtered, &mut out);
+            zeroize::Zeroize::zeroize(&mut *filtered);
+        }
+    }
     // Nothing was held; just closes the stream (zeroes).
     m.finish(&mut out);
     if cli_ok {
         cli.send_output(stream, &mut out);
     }
     let _ = ready.send(());
+}
+
+/// `ward ssh --sudo` ([`crate::sudo`]): what each output reader watches.
+enum Watch {
+    /// The first byte of `stdout` gives up on the password (no prompt came).
+    Stdout(crate::sudo::Gate),
+    /// The `stderr`: the marker is taken out; the first one opens the password, a second
+    /// one kills the group.
+    Stderr {
+        gate: crate::sudo::Gate,
+        filter: crate::sudo::Filter,
+        group: Arc<Group>,
+    },
 }
 
 /// Reads from `f` everything that is already there, until `buf` is full (Phase 28g, 2nd
@@ -753,6 +811,35 @@ fn write_stdin(mut f: File, queue: Receiver<Option<Secret>>) {
         if f.write_all(data.expose()).is_err() {
             break;
         }
+    }
+}
+
+/// `ward ssh --sudo` ([`crate::sudo`]): waits for the prompt; with it, writes the
+/// password and a line break (once) and waits until `sudo` took it; then the CLI's
+/// input, as [`write_stdin`]. With the input declared null, the child's input closes
+/// once the password was taken.
+fn write_stdin_sudo(
+    mut f: File,
+    queue: Receiver<Option<Secret>>,
+    gate: crate::sudo::Gate,
+    password: Secret,
+    null_stdin: bool,
+) {
+    if gate.wait(crate::sudo::PROMPT_DEADLINE) == crate::sudo::Step::Password {
+        debug!("ssh: prompt do sudo visto; senha entregue pela entrada do filho");
+        let written = f.write_all(password.expose()).is_ok() && f.write_all(b"\n").is_ok();
+        drop(password);
+        // The CLI's input waits until `sudo` took the password; on a second prompt the
+        // session dies and nothing more is written.
+        if !written || !gate.wait_taken(crate::sudo::SETTLE) {
+            return;
+        }
+    } else {
+        debug!("ssh: o sudo não pediu senha; nada foi escrito");
+        drop(password);
+    }
+    if !null_stdin {
+        write_stdin(f, queue);
     }
 }
 
@@ -917,7 +1004,11 @@ pub(crate) fn session_with(
         agent,
         lock,
         null_stdin,
+        sudo,
     } = preparation;
+    // `--sudo` never comes with a pty (the protocol and `prepare_ssh` refuse it).
+    let sudo = if pty.is_some() { None } else { sudo };
+    let gate = sudo.as_ref().map(|_| crate::sudo::Gate::default());
     let launched = match pty {
         Some(j) => command
             .launch_in_pty(j.rows, j.cols)
@@ -1015,8 +1106,19 @@ pub(crate) fn session_with(
     for (f, stream, name) in outputs {
         let Some(f) = f else { continue };
         let (m, c, p, t) = (mask.clone(), cli.clone(), stop.clone(), ready_tx.clone());
-        if thread(name, move || read_output(f, stream, m, c, p, t)) {
+        let watch = match (&gate, &sudo, stream) {
+            (Some(g), _, Stream::Stdout) => Some(Watch::Stdout(g.clone())),
+            (Some(g), Some(x), Stream::Stderr) => Some(Watch::Stderr {
+                gate: g.clone(),
+                filter: crate::sudo::Filter::new(x.marker.clone()),
+                group: group.clone(),
+            }),
+            _ => None,
+        };
+        if thread(name, move || read_output(f, stream, m, c, p, t, watch)) {
             readers += 1;
+        } else if let Some(g) = &gate {
+            g.give_up();
         }
     }
     drop(ready_tx);
@@ -1024,14 +1126,23 @@ pub(crate) fn session_with(
     // Phase 54b: null input, the child's closes right away (end of input, like
     // `/dev/null`). In the pty the master is also the output and stays; data that arrives
     // kills the group.
-    let stdin = if pty.is_none() && null_stdin {
+    let stdin = if pty.is_none() && null_stdin && sudo.is_none() {
         drop(stdin);
         None
     } else {
         stdin
     };
-    if let Some(f) = stdin {
-        thread("wardd-run-entrada", move || write_stdin(f, queue_rx));
+    match (stdin, sudo, gate.clone()) {
+        (Some(f), Some(x), Some(g)) => {
+            let crate::sudo::SudoFeed { password, .. } = x;
+            thread("wardd-run-entrada", move || {
+                write_stdin_sudo(f, queue_rx, g, password, null_stdin)
+            });
+        }
+        (Some(f), _, _) => {
+            thread("wardd-run-entrada", move || write_stdin(f, queue_rx));
+        }
+        (None, _, _) => {}
     }
     let reader_ok = match stream.try_clone() {
         Ok(s) => {
@@ -1052,6 +1163,10 @@ pub(crate) fn session_with(
     // (V4.15, D12) and the missing output is delivered.
     let _ = group.wait_for_end();
     group.kill_with_child_sessions();
+    // `--sudo`: after the end, the password is never written.
+    if let Some(g) = &gate {
+        g.give_up();
+    }
     let result = group.collect();
     drop(bridge);
     drop(agent);

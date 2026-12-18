@@ -39,5 +39,6 @@ pub mod playwright;
 pub mod server;
 pub mod ssh;
 pub mod ssh_agent;
+pub mod sudo;
 pub mod udisks;
 pub mod usage;

@@ -150,11 +150,25 @@ fn describe(request: &Request) -> Option<Description<'_>> {
             entry,
             command,
             stdin_kind,
+            sudo,
             ..
         } => (
             Operation::Ssh,
             entry.as_str(),
-            display::display_args(command, MAX_DISPLAYED_TEXT),
+            // `--sudo`: the window shows the command as it runs on the server, under
+            // `sudo` with the entry's password.
+            if *sudo {
+                // Unquoted, unlike every argument (D51: no ambiguity with an argument
+                // "sudo").
+                let mut c = String::from("sudo ");
+                c.push_str(&display::display_args(
+                    command,
+                    MAX_DISPLAYED_TEXT - c.len(),
+                ));
+                c
+            } else {
+                display::display_args(command, MAX_DISPLAYED_TEXT)
+            },
             String::new(),
             hidden(stdin_kind),
         ),

@@ -470,11 +470,18 @@ impl Daemon {
             token,
             window_size,
             stdin_kind,
+            sudo,
         } = &request
         else {
             return Err(ResponseError::InvalidRequest);
         };
         let with_command = !command.is_empty();
+        let sudo = *sudo;
+        // `--sudo` (crate::sudo): only with a command, never with the token of the
+        // Connect button nor the pty (the protocol already refuses; checked again).
+        if sudo && (!with_command || token.is_some() || window_size.is_some()) {
+            return Err(ResponseError::InvalidRequest);
+        }
         // Pty only in the interactive one: no command and with the size of the CLI's
         // terminal.
         let window = if with_command { None } else { *window_size };
@@ -500,11 +507,21 @@ impl Daemon {
             return Err(ResponseError::InvalidRequest);
         };
         // With the state locked: the entry may have changed during the approval.
-        let (host, port, username, cred, sftp, mask, locks, initial, jump, sessions) = {
+        let (host, port, username, cred, sftp, mask, locks, initial, jump, sessions, sudo_pw) = {
             let st = self.state();
             let a = st.open.as_ref().ok_or(ResponseError::Locked)?;
             let e = visible(&a.entries, &name).ok_or(ResponseError::EntryNotFound)?;
             verify_kind(e, with_command)?;
+            // The `sudo` password: the secret extra `SUDO_PASSWORD` or, without it, the
+            // SSH password (crate::sudo). Under the same lock as the rest.
+            let sudo_pw = if sudo {
+                Some(crate::sudo::password_of(e).map_err(|r| {
+                    warning!("{}; nada foi executado", r.text());
+                    ResponseError::InvalidRequest
+                })?)
+            } else {
+                None
+            };
             let (host, port, username, auth, sftp, jump_name) = match e.data() {
                 Data::Server(s) => (
                     &s.host,
@@ -549,6 +566,7 @@ impl Daemon {
                 initial,
                 jump,
                 self.run_sessions(&st),
+                sudo_pw,
             )
         };
         // Ward's `known_hosts` verified (0700/0600, no link) before any `ssh`.
@@ -605,10 +623,26 @@ impl Daemon {
                 public_key,
             },
         };
+        // `--sudo`: the remote command becomes `sudo -S -k -p <marker> -- /bin/sh -c '…'`.
+        let sudo_feed = match sudo_pw {
+            None => None,
+            Some(password) => {
+                let marker = crate::sudo::new_marker().ok_or(ResponseError::Internal)?;
+                Some(crate::sudo::SudoFeed { password, marker })
+            }
+        };
+        let sudo_command = match &sudo_feed {
+            None => None,
+            Some(x) => Some(vec![
+                crate::sudo::remote_command(&x.marker, &command).ok_or(ResponseError::Internal)?,
+            ]),
+        };
         let program = if sftp {
             Program::Sftp
         } else {
-            Program::Ssh { command: &command }
+            Program::Ssh {
+                command: sudo_command.as_deref().unwrap_or(&command),
+            }
         };
         let destination = match &bridge {
             None => Destination {
@@ -667,6 +701,9 @@ impl Daemon {
         if bridge.is_some() {
             debug!("ssh: com salto (ponte em 127.0.0.1)");
         }
+        if sudo_feed.is_some() {
+            warning!("ssh: modo sudo; o Ward responde ao prompt do sudo com a senha da entrada");
+        }
         Ok(Preparation {
             command: cmd,
             mask,
@@ -687,6 +724,7 @@ impl Daemon {
                 initial,
             }),
             null_stdin,
+            sudo: sudo_feed,
         })
     }
 }
