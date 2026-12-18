@@ -216,7 +216,8 @@ pub fn execute(cmd: Command, e: &mut dyn Env) -> u8 {
             entry,
             token_fd,
             command,
-        } => ssh(e, entry, token_fd, command),
+            sudo,
+        } => ssh(e, entry, token_fd, command, sudo),
         Command::Playwright { entry } => playwright(e, entry),
         Command::Login { entry } => login(e, entry),
     }
@@ -434,7 +435,7 @@ fn run(e: &mut dyn Env, entry: String, argv: Vec<OsString>) -> u8 {
     drop(request);
     let writer = Arc::new(Mutex::new(writer));
     forward_stdin(e, writer, kind);
-    receive_session(e, session)
+    receive_session(e, session, false)
 }
 
 /// The standard input goes to the command in a thread; at its end, an empty frame.
@@ -466,7 +467,12 @@ fn forward_stdin(e: &mut dyn Env, writer: Arc<Mutex<SessionWriter>>, kind: Stdin
 }
 
 /// Forwards the session output until the end frame and returns the code.
-fn receive_session(e: &mut dyn Env, mut session: Session) -> u8 {
+/// Message of `ward ssh --sudo` refused by the daemon (`invalid_request`): the entry
+/// has no password to give to `sudo` (nothing ran).
+pub const MSG_SUDO_REFUSED: &str = "o --sudo não vale para esta entrada: só servidor, com a senha do \
+     SSH ou com o extra secreto SUDO_PASSWORD (nada foi executado)";
+
+fn receive_session(e: &mut dyn Env, mut session: Session, sudo: bool) -> u8 {
     loop {
         match session.receive() {
             Ok(Response::Output { stream, data }) => {
@@ -480,6 +486,9 @@ fn receive_session(e: &mut dyn Env, mut session: Session) -> u8 {
             Ok(Response::Exit { code }) => {
                 let _ = e.stdout().flush();
                 return code;
+            }
+            Ok(Response::Error(ResponseError::InvalidRequest)) if sudo => {
+                return fail_run(e, MSG_SUDO_REFUSED);
             }
             Ok(Response::Error(error)) => return fail_run(e, &daemon_message(&error)),
             Ok(_) => return fail_run(e, "resposta inesperada do daemon"),
@@ -499,6 +508,7 @@ pub fn ssh_request(
     command: Vec<OsString>,
     window: Option<WindowSize>,
     stdin_kind: StdinKind,
+    sudo: bool,
 ) -> Result<Request, &'static str> {
     use std::os::unix::ffi::OsStringExt;
     let command: Vec<Vec<u8>> = command.into_iter().map(OsStringExt::into_vec).collect();
@@ -514,6 +524,7 @@ pub fn ssh_request(
         token,
         window_size: window,
         stdin_kind,
+        sudo,
     };
     match ward_core::protocol::encode_request(Role::Agent, &request) {
         Ok(_) => Ok(request),
@@ -546,7 +557,13 @@ fn token_from_channel(e: &mut dyn Env, fd: u32) -> Result<Secret, &'static str> 
 /// followed. No secret passes through here (S1). The token of the Connect button (D3) arrives
 /// through an fd inherited from the app, never through argv or environment, and is read
 /// and the fd closed before connecting.
-fn ssh(e: &mut dyn Env, entry: String, token_fd: Option<u32>, command: Vec<OsString>) -> u8 {
+fn ssh(
+    e: &mut dyn Env,
+    entry: String,
+    token_fd: Option<u32>,
+    command: Vec<OsString>,
+    sudo: bool,
+) -> u8 {
     let token = match token_fd.map(|fd| token_from_channel(e, fd)).transpose() {
         Ok(t) => t,
         Err(msg) => return fail_run(e, msg),
@@ -557,7 +574,7 @@ fn ssh(e: &mut dyn Env, entry: String, token_fd: Option<u32>, command: Vec<OsStr
         None
     };
     let kind = e.stdin_kind();
-    let request = match ssh_request(entry, token, command, window, kind) {
+    let request = match ssh_request(entry, token, command, window, kind, sudo) {
         Ok(p) => p,
         Err(msg) => return fail_run(e, msg),
     };
@@ -591,7 +608,7 @@ fn ssh(e: &mut dyn Env, entry: String, token_fd: Option<u32>, command: Vec<OsStr
         track_window(e, initial, writer.clone(), done.clone());
     }
     forward_stdin(e, writer, kind);
-    let code = receive_session(e, session);
+    let code = receive_session(e, session, sudo);
     done.store(true, Ordering::Release);
     drop(raw);
     code

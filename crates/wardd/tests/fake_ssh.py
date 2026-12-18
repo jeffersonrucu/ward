@@ -199,6 +199,66 @@ def talk(port, msg):
         s.close()
 
 
+def read_line_with_deadline(seconds):
+    """One line of the input, or None after `seconds` (the daemon must not write it)."""
+    import select
+
+    end = time.time() + seconds
+    data = b""
+    while not data.endswith(b"\n"):
+        left = end - time.time()
+        if left <= 0 or not select.select([0], [], [], left)[0]:
+            return None
+        d = os.read(0, 1)
+        if not d:
+            return data or None
+        data += d
+    return data
+
+
+def fake_sudo(mode, remote, extra):
+    """`ward ssh --sudo`: plays `sudo -S -p <marker>` on the server. The sha256 of the
+    line read as the password goes to the record (never the value)."""
+    marker = remote.split(" ")[4]
+    extra["sudo_marcador"] = marker
+    extra["sudo_comando"] = remote
+    if mode == "sudo-nopasswd":
+        # NOPASSWD: no prompt; the CLI's input goes straight to the command.
+        print("sem-senha", flush=True)
+        rest = sys.stdin.buffer.read()
+        extra["entrada_sha256"] = hashlib.sha256(rest).hexdigest()
+        record(extra)
+        sys.stdout.buffer.write(b"entrada=" + rest + b"\n")
+        sys.stdout.flush()
+        sys.exit(0)
+    # A warning of `ssh` comes first; the marker arrives in two pieces.
+    sys.stderr.write("Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.\r\n")
+    sys.stderr.write(marker[:5])
+    sys.stderr.flush()
+    time.sleep(0.2)
+    sys.stderr.write(marker[5:])
+    sys.stderr.flush()
+    line = read_line_with_deadline(20)
+    extra["sudo_linha"] = "nenhuma" if line is None else "sim"
+    if line is not None:
+        extra["sudo_sha256"] = hashlib.sha256(line.rstrip(b"\n")).hexdigest()
+    record(extra)
+    if mode == "sudo-errada":
+        sys.stderr.write("Sorry, try again.\n" + marker)
+        sys.stderr.flush()
+        again = read_line_with_deadline(5)
+        extra["segunda"] = "nenhuma" if again is None else "sim"
+        record(extra)
+        time.sleep(20)
+        sys.exit(1)
+    sys.stdout.buffer.write(b"senha-lida=" + (line or b"").rstrip(b"\n") + b"\n")
+    print("remoto=" + remote.split(" -- ", 1)[1], flush=True)
+    rest = sys.stdin.buffer.read()
+    sys.stdout.buffer.write(b"entrada=" + rest + b"\n")
+    sys.stdout.flush()
+    sys.exit(0)
+
+
 def main():
     mode = read_file("modo", "normal")
     extra = {}
@@ -259,6 +319,9 @@ def main():
         record(extra)
     else:
         record(extra)
+    remote = ARGV[ARGV.index("--") + 2 :] if "--" in ARGV else []
+    if len(remote) == 1 and remote[0].startswith("sudo -S -k -p "):
+        fake_sudo(mode, remote[0], extra)
     if mode == "tempo":
         # The timing script of the M4 audit: prefix candidate held between `A` and `Z`.
         secret = os.environ.get("SSHPASS", "")

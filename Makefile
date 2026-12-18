@@ -430,6 +430,13 @@ test-docker-platform: origins
 ## test-docker-uid: V3.2 (D49) in an ubuntu:24.04 container: the test wardd runs as
 ## uid 1000; clients of another uid (4242, also with CAP_DAC_OVERRIDE) and root are
 ## refused without getting a byte; uid 1000 is served
+## `ward ssh --sudo` end to end: throwaway SSH server with `sudo` asking for a password
+## (dev/services/ssh-sudo/, only on 127.0.0.1, fake passwords per run), real ssh/sshpass/sudo.
+## Needs Docker and /usr/bin/sshpass; outside `make check`.
+.PHONY: test-ssh-sudo
+test-ssh-sudo: origins
+	CARGO=$(CARGO) dev/tests/ssh-sudo-e2e.sh
+
 test-docker-uid: origins
 	$(CARGO) build --quiet --locked -p wardd --features test-mode --bin wardd --example wardd-test-client
 	dev/tests/docker-uid.sh target/debug/wardd target/debug/examples/wardd-test-client

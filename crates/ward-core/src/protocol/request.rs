@@ -265,6 +265,12 @@ pub enum Request {
         window_size: Option<WindowSize>,
         /// Phase 54b (D68): what the standard input of the CLI is.
         stdin_kind: StdinKind,
+        /// `ward ssh --sudo`: the remote command runs under `sudo`, and the daemon
+        /// itself answers the `sudo` prompt with the entry's SSH password (written to
+        /// the child's input, never to argv, environment, file or log). Requires a
+        /// command; never with the token nor with the pty. Written only when `true`
+        /// (the frames without it stay byte for byte the 0.2.0 ones).
+        sudo: bool,
     },
     Login {
         entry: String,
@@ -470,13 +476,15 @@ impl Request {
                 command,
                 token,
                 window_size,
+                sudo,
                 ..
             } => ok(name_ok(entry)
                 && command_ok(command, false)
                 && token
                     .as_ref()
                     .is_none_or(|t| !t.is_empty() && t.len() <= MAX_NAME)
-                && window_size.is_none_or(window_size_ok)),
+                && window_size.is_none_or(window_size_ok)
+                && (!sudo || (!command.is_empty() && token.is_none() && window_size.is_none()))),
             Request::Resize(j) => ok(window_size_ok(*j)),
             Request::Stdin { data } => ok(data.len() <= MAX_ARGUMENT),
             Request::Login { entry }
@@ -584,6 +592,7 @@ impl Request {
                 token,
                 window_size,
                 stdin_kind,
+                sudo,
             } => {
                 e.key("entry");
                 e.text(entry);
@@ -591,6 +600,10 @@ impl Request {
                 write_bytes(e, command);
                 e.key("stdin_kind");
                 e.text(stdin_kind.name());
+                if *sudo {
+                    e.key("sudo");
+                    e.boolean(true);
+                }
                 if let Some(t) = token {
                     e.key("token");
                     e.base64(t.expose());
@@ -944,12 +957,19 @@ pub(crate) fn read(op: Operation, mut c: Fields) -> R<Request> {
                 None => None,
             };
             let stdin_kind = read_stdin_kind(&mut c)?;
+            // Only `true` is written; an explicit `false` is out of format.
+            let sudo = match c.take("sudo") {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                Some(_) => return Err(InvalidJson),
+            };
             Request::Ssh {
                 entry,
                 command,
                 token,
                 window_size,
                 stdin_kind,
+                sudo,
             }
         }
         Operation::Login => Request::Login {
