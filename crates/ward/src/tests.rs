@@ -631,7 +631,9 @@ mod with_fake_daemon {
                     token: t,
                     window_size,
                     stdin_kind,
+                    sudo,
                 } => {
+                    assert!(!sudo);
                     assert_eq!(entry, "acme-ssh");
                     assert_eq!(*stdin_kind, ward_core::protocol::StdinKind::Null);
                     let c: Vec<&[u8]> = command.iter().map(|x| x.as_slice()).collect();
@@ -658,6 +660,85 @@ mod with_fake_daemon {
         let mut t = test_env(&dir);
         assert_eq!(t.run(&["ssh", "t-nota", "id"]), EXIT_RUN_ERROR);
         assert_eq!(t.err(), "ward: tipo sem entrega\n");
+    }
+
+    /// `ward ssh --sudo`: the request carries `sudo` and the command (never a password:
+    /// the CLI has none); `--sudo` before or right after the entry; without a command or
+    /// with `--token-fd`, usage error before connecting; the daemon's `invalid_request`
+    /// becomes the fixed message of the sudo.
+    #[test]
+    fn ssh_sudo_request_and_refusal() {
+        use crate::commands::{EXIT_RUN_ERROR, MSG_SUDO_REFUSED};
+        use ward_core::protocol::Stream;
+        let dir = TestDir::new();
+        let _v = fake_server(
+            &dir,
+            Some(Arc::new(move |p: &Request| match p {
+                Request::Status => encode(&state_response(false)),
+                Request::Ssh { entry, .. } if entry == "s-chave" => {
+                    encode(&Response::Error(ResponseError::InvalidRequest))
+                }
+                Request::Ssh {
+                    entry,
+                    command,
+                    token,
+                    window_size,
+                    sudo,
+                    ..
+                } => {
+                    assert_eq!(entry, "acme-ssh");
+                    assert!(*sudo);
+                    assert!(token.is_none() && window_size.is_none());
+                    let c: Vec<&[u8]> = command.iter().map(|x| x.as_slice()).collect();
+                    assert_eq!(c, [b"systemctl".as_slice(), b"restart", b"nginx"]);
+                    encode(&Response::Output {
+                        stream: Stream::Stdout,
+                        data: Zeroizing::new(b"ok\n".to_vec()),
+                    })
+                }
+                Request::Stdin { .. } => encode(&Response::Exit { code: 0 }),
+                _ => encode(&Response::Error(ResponseError::Unauthorized)),
+            })),
+        );
+        for argv in [
+            &[
+                "ssh",
+                "--sudo",
+                "acme-ssh",
+                "--",
+                "systemctl",
+                "restart",
+                "nginx",
+            ][..],
+            &[
+                "ssh",
+                "acme-ssh",
+                "--sudo",
+                "--",
+                "systemctl",
+                "restart",
+                "nginx",
+            ],
+            &["ssh", "acme-ssh", "--sudo", "systemctl", "restart", "nginx"],
+        ] {
+            let mut t = test_env(&dir);
+            assert_eq!(t.run(argv), 0, "{argv:?}: {}", t.err());
+            assert_eq!(t.out(), "ok\n");
+        }
+        let mut t = test_env(&dir);
+        assert_eq!(t.run(&["ssh", "--sudo", "s-chave", "id"]), EXIT_RUN_ERROR);
+        assert_eq!(t.err(), format!("ward: {MSG_SUDO_REFUSED}\n"));
+        for bad in [
+            &["ssh", "--sudo", "acme-ssh"][..],
+            &["ssh", "acme-ssh", "--sudo"],
+            &["ssh", "acme-ssh", "--sudo", "--"],
+            &["ssh", "--sudo", "--token-fd", "7", "acme-ssh", "id"],
+            &["ssh", "--token-fd", "7", "--sudo", "acme-ssh", "id"],
+        ] {
+            let mut t = test_env(&dir);
+            assert_eq!(t.run(bad), EXIT_USAGE, "{bad:?}");
+            assert!(t.events.is_empty(), "{bad:?}");
+        }
     }
 
     #[test]

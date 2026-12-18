@@ -25,6 +25,10 @@ pub enum Command {
         entry: String,
         token_fd: Option<u32>,
         command: Vec<OsString>,
+        /// `ward ssh --sudo <entry> -- <command…>`: the remote command runs under `sudo`
+        /// and the daemon answers the prompt with the entry's password (never this
+        /// process).
+        sudo: bool,
     },
     /// `ward playwright <entry>` (Phase 44, D6): the daemon logs in on headless Chrome
     /// and the CLI prints only the path of the storage state.
@@ -51,6 +55,8 @@ pub enum UsageError {
     RunUsage,
     /// `ward ssh` without entry, or with `--token-fd` out of format.
     SshUsage,
+    /// `ward ssh --sudo` without a remote command, or with `--token-fd`.
+    SudoUsage,
     /// `ward ssh --token <t>` (Phase 27a): the token in argv is readable in
     /// `/proc/<pid>/cmdline` by any process of the same user. Refused.
     TokenInArgv,
@@ -68,7 +74,12 @@ impl UsageError {
             UsageError::UnexpectedArgument(cmd) => format!("argumento inesperado para `{cmd}`"),
             UsageError::NotUtf8 => "argumento que não é UTF-8".to_owned(),
             UsageError::RunUsage => "uso: ward run <entrada> -- <comando> [argumentos…]".to_owned(),
-            UsageError::SshUsage => "uso: ward ssh <entrada> [--] [comando remoto…]".to_owned(),
+            UsageError::SshUsage => {
+                "uso: ward ssh [--sudo] <entrada> [--] [comando remoto…]".to_owned()
+            }
+            UsageError::SudoUsage => "uso: ward ssh --sudo <entrada> -- <comando remoto…> \
+                 (o --sudo exige um comando e não vale com o --token-fd)"
+                .to_owned(),
             UsageError::TokenInArgv => "o token do Conectar não vai na linha de comando; \
                  use o botão Conectar do app"
                 .to_owned(),
@@ -99,6 +110,12 @@ Uso:
                         ~/.ssh); sem comando, abre o shell remoto no terminal;
                         numa entrada sftp, abre o sftp. A saída volta com os
                         segredos trocados por ••••
+  ward ssh --sudo <entrada> -- <comando remoto…>
+                        roda o comando no servidor com sudo: o Ward responde
+                        ao prompt do sudo com a senha do extra secreto
+                        SUDO_PASSWORD da entrada ou, sem ele, com a senha do
+                        SSH. A senha nunca passa por você; a entrada padrão
+                        segue para o comando depois dela
   ward ssh --token-fd <n> <entrada>
                         o mesmo, aberto pelo botão Conectar do app: o token de
                         uso único chega pelo fd <n> que o app passa ao terminal,
@@ -172,10 +189,18 @@ fn parse_ssh(rest: Vec<OsString>) -> Result<Command, UsageError> {
         return Err(UsageError::TokenInArgv);
     }
     let mut token_fd = None;
-    if it.peek().is_some_and(|a| a == "--token-fd") {
-        it.next();
-        let n = it.next().ok_or(UsageError::SshUsage)?;
-        token_fd = Some(fd_number(&n).ok_or(UsageError::SshUsage)?);
+    let mut sudo = false;
+    loop {
+        if it.peek().is_some_and(|a| a == "--token-fd") && token_fd.is_none() {
+            it.next();
+            let n = it.next().ok_or(UsageError::SshUsage)?;
+            token_fd = Some(fd_number(&n).ok_or(UsageError::SshUsage)?);
+        } else if it.peek().is_some_and(|a| a == "--sudo") && !sudo {
+            it.next();
+            sudo = true;
+        } else {
+            break;
+        }
     }
     let entry = it
         .next()
@@ -185,6 +210,12 @@ fn parse_ssh(rest: Vec<OsString>) -> Result<Command, UsageError> {
     if entry.is_empty() || entry.starts_with('-') {
         return Err(UsageError::SshUsage);
     }
+    // `ward ssh <entry> --sudo -- <command>` also works (right after the entry; a
+    // remote command that starts with `--sudo` makes no sense).
+    if !sudo && it.peek().is_some_and(|a| a == "--sudo") {
+        it.next();
+        sudo = true;
+    }
     if it.peek().is_some_and(|a| a == "--") {
         it.next();
     }
@@ -192,10 +223,14 @@ fn parse_ssh(rest: Vec<OsString>) -> Result<Command, UsageError> {
     if command.first().is_some_and(|a| a.is_empty()) {
         return Err(UsageError::SshUsage);
     }
+    if sudo && (command.is_empty() || token_fd.is_some()) {
+        return Err(UsageError::SudoUsage);
+    }
     Ok(Command::Ssh {
         entry,
         token_fd,
         command,
+        sudo,
     })
 }
 
@@ -392,6 +427,7 @@ mod tests {
                 entry: "acme-ssh-senha-stage".into(),
                 token_fd: None,
                 command: vec![],
+                sudo: false,
             })
         );
         assert_eq!(
@@ -400,6 +436,7 @@ mod tests {
                 entry: "e".into(),
                 token_fd: None,
                 command: vec!["whoami".into()],
+                sudo: false,
             })
         );
         assert_eq!(
@@ -408,6 +445,7 @@ mod tests {
                 entry: "e".into(),
                 token_fd: None,
                 command: vec!["ls".into(), "-la".into()],
+                sudo: false,
             })
         );
         assert_eq!(
@@ -416,6 +454,7 @@ mod tests {
                 entry: "e".into(),
                 token_fd: Some(7),
                 command: vec![],
+                sudo: false,
             })
         );
         for bad in [
@@ -464,6 +503,7 @@ mod tests {
                 entry: "e".into(),
                 token_fd: None,
                 command: vec!["--token".into(), t.into()],
+                sudo: false,
             })
         );
         let m = parse_args(&["ssh", "--token", "falso-SSH-senha-01!"])
