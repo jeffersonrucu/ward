@@ -313,6 +313,7 @@ fn ssh_request(
             .collect(),
         token: token.map(|t| Secret::from_bytes(t.expose().to_vec())),
         window_size: window,
+        sudo: false,
         // Phase 54b: the tests send the input over the socket (like a pipe), or type
         // it in the pty.
         stdin_kind: if window.is_some() {
@@ -1557,4 +1558,404 @@ except OSError as e:
         "a ponte aceitou depois de travar: {t}"
     );
     assert!(nobody_with_w(&c));
+}
+
+// --- `ward ssh --sudo` -----------------------------------------------------------------
+
+/// Password of the `SUDO_PASSWORD` extra (fake).
+const SUDO_PASSWORD: &str = SECRETS[3];
+
+fn sudo_request(
+    entry: &str,
+    command: &[&str],
+    stdin_kind: ward_core::protocol::StdinKind,
+) -> Request {
+    Request::Ssh {
+        entry: entry.into(),
+        command: command
+            .iter()
+            .map(|c| Zeroizing::new(c.as_bytes().to_vec()))
+            .collect(),
+        token: None,
+        window_size: None,
+        stdin_kind,
+        sudo: true,
+    }
+}
+
+/// Server entry with extras (the `fields` of [`server_json`] plus `extras`).
+fn server_with_extras(name: &str, auth_fields: &str, extras: &str) -> String {
+    format!(
+        r#"{{"entry":{{"name":"{name}","group":"clientex","environment":"stage","type":"server","fields":{{"host":"127.0.0.1","port":"2222","username":"deploy",{auth_fields}}},"extras":[{extras}]}}}}"#
+    )
+}
+
+fn sudo_scene(label: &str) -> Scene {
+    let c = scene(label);
+    let secret_extra = format!(
+        r#"{{"name":"sudo_password","value":"{}","secret":true}}"#,
+        b64(SUDO_PASSWORD.as_bytes())
+    );
+    let plain_extra = format!(
+        r#"{{"name":"SUDO_PASSWORD","value":"{}","secret":false}}"#,
+        b64(b"texto-visivel")
+    );
+    let (key, pp) = generate_key(&c.dir.0);
+    let key_auth = format!(
+        r#""private_key":"{}","passphrase":"{}""#,
+        b64(&key),
+        b64(pp.as_bytes())
+    );
+    save(
+        &c.d,
+        &server_with_extras("s-sudo", &password_auth(), &secret_extra),
+    );
+    save(
+        &c.d,
+        &server_with_extras("s-sudo-texto", &password_auth(), &plain_extra),
+    );
+    save(
+        &c.d,
+        &server_with_extras("s-chave-sudo", &key_auth, &secret_extra),
+    );
+    for n in ["s-sudo", "s-sudo-texto", "s-chave-sudo"] {
+        assert!(ok(&set_level(&c.d, Role::App, n, "free", PIN)));
+    }
+    c
+}
+
+/// The fake `ssh` record (direct, or the one `sshpass` runs).
+fn ssh_record(c: &Scene) -> Rec {
+    c.record("ssh")
+}
+
+fn no_secret_out(r: &Session) {
+    for s in [SSH_PASSWORD, SUDO_PASSWORD] {
+        assert!(
+            !contains(&r.stdout, s.as_bytes()) && !contains(&r.stderr, s.as_bytes()),
+            "{r:?}"
+        );
+    }
+}
+
+/// `--sudo` without the extra: the SSH password answers the prompt, written by the
+/// daemon on the child's input after the marker (split in two pieces, after an `ssh`
+/// warning); the marker never reaches the CLI; the whole command goes quoted under
+/// `sudo -S -k`; the password is never in argv; the output that repeats it comes back
+/// masked; and the CLI's input goes to the command after the password.
+#[test]
+fn sudo_default_is_the_ssh_password_and_input_follows() {
+    let c = sudo_scene("sudo-padrao");
+    c.set_mode("sudo");
+    let r = session(
+        &c,
+        sudo_request(
+            "s-livre",
+            &["cd /srv && echo", "it's"],
+            ward_core::protocol::StdinKind::Pipe,
+        ),
+        |s| {
+            send(
+                s,
+                &Request::Stdin {
+                    data: Secret::from_bytes(b"s\n".to_vec()),
+                },
+            );
+            close_stdin(s);
+        },
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    let rec = ssh_record(&c);
+    assert_eq!(rec.one("sudo_linha"), "sim");
+    assert_eq!(rec.one("sudo_sha256"), sha256(SSH_PASSWORD.as_bytes()));
+    let marker = rec.one("sudo_marcador");
+    assert!(
+        marker.starts_with("WARDSUDO") && marker.len() == 40,
+        "{marker}"
+    );
+    let a = argv(&rec);
+    assert_eq!(
+        a.last().unwrap(),
+        &format!("sudo -S -k -p {marker} -- /bin/sh -c 'cd /srv && echo it'\\''s'")
+    );
+    for x in argv(&c.record("sshpass")).iter().chain(a.iter()) {
+        assert!(
+            !x.contains(SSH_PASSWORD) && !x.contains(SUDO_PASSWORD),
+            "{x}"
+        );
+    }
+    let out = r.text();
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(out.contains("senha-lida=••••\n"), "{out}");
+    assert!(out.contains("remoto=/bin/sh -c 'cd /srv"), "{out}");
+    assert!(out.contains("entrada=s\n\n"), "{out}");
+    assert!(err.contains("Warning: Permanently added"), "{err}");
+    assert!(
+        !out.contains("WARDSUDO") && !err.contains("WARDSUDO"),
+        "{err}"
+    );
+    no_secret_out(&r);
+}
+
+/// The secret extra `SUDO_PASSWORD` (any spelling of the name) wins over the SSH
+/// password, on a password entry and on a key entry (which has no password of its own).
+#[test]
+fn sudo_extra_password_wins_and_works_with_a_key() {
+    for (label, entry) in [("sudo-extra", "s-sudo"), ("sudo-chave", "s-chave-sudo")] {
+        let c = sudo_scene(label);
+        c.set_mode("sudo");
+        let r = session(
+            &c,
+            sudo_request(entry, &["id"], ward_core::protocol::StdinKind::Null),
+            close_stdin,
+        );
+        assert_eq!(r.end, Some(0), "{entry}: {r:?}");
+        let rec = ssh_record(&c);
+        assert_eq!(
+            rec.one("sudo_sha256"),
+            sha256(SUDO_PASSWORD.as_bytes()),
+            "{entry}"
+        );
+        // Null input: closed right after the password.
+        assert!(r.text().contains("entrada=\n"), "{}", r.text());
+        assert!(r.text().contains("senha-lida=••••\n"), "{}", r.text());
+        no_secret_out(&r);
+    }
+}
+
+/// Refused before running anything: key entry without the extra, the extra as plain
+/// text, `sftp`; the token of the Connect button and the pty never go with `--sudo`.
+#[test]
+fn sudo_refusals_without_running_anything() {
+    let c = sudo_scene("sudo-recusas");
+    for entry in ["s-chave", "s-sudo-texto", "f-sftp"] {
+        let r = session(
+            &c,
+            sudo_request(entry, &["id"], ward_core::protocol::StdinKind::Null),
+            |_| {},
+        );
+        assert_eq!(
+            r.failure,
+            Some(ResponseError::InvalidRequest),
+            "{entry}: {r:?}"
+        );
+    }
+    assert!(c.nothing_ran());
+    // The protocol itself refuses `sudo` without a command, with a token or a pty.
+    let t = c.token("s-livre");
+    for bad in [
+        sudo_request("s-livre", &[], ward_core::protocol::StdinKind::Null),
+        Request::Ssh {
+            entry: "s-livre".into(),
+            command: vec![Zeroizing::new(b"id".to_vec())],
+            token: Some(t),
+            window_size: None,
+            stdin_kind: ward_core::protocol::StdinKind::Null,
+            sudo: true,
+        },
+        Request::Ssh {
+            entry: "s-livre".into(),
+            command: vec![Zeroizing::new(b"id".to_vec())],
+            token: None,
+            window_size: Some(WindowSize { rows: 24, cols: 80 }),
+            stdin_kind: ward_core::protocol::StdinKind::Terminal,
+            sudo: true,
+        },
+    ] {
+        assert!(
+            protocol::encode_request(Role::Agent, &bad).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+/// Attack: `sudo` asks again (wrong password). The password is written only once; the
+/// group dies at the second prompt (no input becomes a password attempt) and the CLI
+/// gets the notice.
+#[test]
+fn sudo_attack_wrong_password_written_once_and_session_dies() {
+    let c = sudo_scene("sudo-errada");
+    c.set_mode("sudo-errada");
+    let start = Instant::now();
+    let r = session(
+        &c,
+        sudo_request("s-livre", &["id"], ward_core::protocol::StdinKind::Pipe),
+        |s| {
+            send(
+                s,
+                &Request::Stdin {
+                    data: Secret::from_bytes(b"nao-e-senha\n".to_vec()),
+                },
+            );
+        },
+    );
+    assert!(start.elapsed() < Duration::from_secs(15), "{r:?}");
+    assert_ne!(r.end, Some(0), "{r:?}");
+    let err = String::from_utf8_lossy(&r.stderr);
+    assert!(err.contains("o sudo recusou a senha"), "{err}");
+    assert!(!err.contains("WARDSUDO"), "{err}");
+    let rec = ssh_record(&c);
+    assert_eq!(rec.one("sudo_sha256"), sha256(SSH_PASSWORD.as_bytes()));
+    assert!(!rec.all("segunda").iter().any(|v| v == "sim"), "{rec:?}");
+    no_secret_out(&r);
+}
+
+/// Attack: `NOPASSWD` (no prompt). The output comes first, the password is never
+/// written, and the CLI's input reaches the command untouched.
+#[test]
+fn sudo_attack_without_prompt_never_writes_the_password() {
+    let c = sudo_scene("sudo-nopasswd");
+    c.set_mode("sudo-nopasswd");
+    let r = session(
+        &c,
+        sudo_request("s-livre", &["id"], ward_core::protocol::StdinKind::Pipe),
+        |s| {
+            std::thread::sleep(Duration::from_millis(500));
+            send(
+                s,
+                &Request::Stdin {
+                    data: Secret::from_bytes(b"dados\n".to_vec()),
+                },
+            );
+            close_stdin(s);
+        },
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    assert_eq!(r.text(), "sem-senha\nentrada=dados\n\n");
+    let rec = ssh_record(&c);
+    assert_eq!(rec.one("entrada_sha256"), sha256(b"dados\n"));
+    no_secret_out(&r);
+}
+
+// --- `ward ssh --sudo` end to end (real `ssh`/`sshpass`, real `sudo`) ---------------------
+
+/// Against the container of `dev/tests/ssh-sudo-e2e.sh` (`make test-ssh-sudo`): only with
+/// `WARD_E2E_SUDO_DIR` (fake passwords of the run) and `WARD_E2E_SUDO_PORT`; without
+/// them it does nothing. Real `ssh`, `sshpass` and `sudo` that asks for a password:
+/// - `deploy`: the SSH password answers `sudo` (default); the command runs as root; a
+///   script that reads one line from the input gets the CLI's line;
+/// - `ops` (`rootpw`): the secret extra `SUDO_PASSWORD` (root's password) answers;
+///   without it, the SSH password is wrong: written once, the session dies with the
+///   notice;
+/// - `nopass` (`NOPASSWD`): no prompt, nothing written, the input reaches the command.
+#[test]
+fn e2e_sudo_against_a_real_server() {
+    let (Ok(dir), Ok(port)) = (
+        std::env::var("WARD_E2E_SUDO_DIR"),
+        std::env::var("WARD_E2E_SUDO_PORT"),
+    ) else {
+        eprintln!("e2e do sudo: sem WARD_E2E_SUDO_DIR/WARD_E2E_SUDO_PORT; pulado");
+        return;
+    };
+    let read = |n: &str| fs::read_to_string(Path::new(&dir).join(format!("senha-{n}"))).unwrap();
+    let (p_deploy, p_ops, p_nopass, p_root) =
+        (read("deploy"), read("ops"), read("nopass"), read("root"));
+    let tdir = Dir::new("sudo-e2e");
+    let (d, _) = test_vault(&tdir);
+    let rt = Rt::new("sudo-e2e");
+    let d = d
+        .with_engine(Engine::new(
+            Arc::new(ManualClock::default()),
+            Box::new(NoApp),
+        ))
+        .with_ssh_programs(SshPrograms::from_system())
+        .with_temp_root(rt.0.clone());
+    let entry = |name: &str, user: &str, pw: &str, extra: Option<&str>| {
+        let extras = extra.map_or(String::new(), |x| {
+            format!(
+                r#","extras":[{{"name":"SUDO_PASSWORD","value":"{}","secret":true}}]"#,
+                b64(x.as_bytes())
+            )
+        });
+        format!(
+            r#"{{"entry":{{"name":"{name}","group":"clientex","environment":"dev","type":"server","fields":{{"host":"127.0.0.1","port":"{port}","username":"{user}","password":"{}"}}{extras}}}}}"#,
+            b64(pw.as_bytes())
+        )
+    };
+    save(&d, &entry("e-deploy", "deploy", &p_deploy, None));
+    save(&d, &entry("e-ops-extra", "ops", &p_ops, Some(&p_root)));
+    save(&d, &entry("e-ops", "ops", &p_ops, None));
+    save(&d, &entry("e-nopass", "nopass", &p_nopass, None));
+    for n in ["e-deploy", "e-ops-extra", "e-ops", "e-nopass"] {
+        assert!(ok(&set_level(&d, Role::App, n, "free", PIN)));
+    }
+    let c = Scene {
+        d: Arc::new(d),
+        dir: tdir,
+        rt,
+        base: PathBuf::new(),
+        clock: ManualClock::default(),
+    };
+    let secrets = [&p_deploy, &p_ops, &p_nopass, &p_root];
+    let clean = |r: &Session| {
+        for s in secrets {
+            assert!(!contains(&r.stdout, s.as_bytes()) && !contains(&r.stderr, s.as_bytes()));
+        }
+        assert!(!contains(&r.stdout, b"WARDSUDO") && !contains(&r.stderr, b"WARDSUDO"));
+    };
+    let pipe = ward_core::protocol::StdinKind::Pipe;
+    let with_line = |line: &'static [u8]| {
+        move |s: &mut UnixStream| {
+            send(
+                s,
+                &Request::Stdin {
+                    data: Secret::from_bytes(line.to_vec()),
+                },
+            );
+            close_stdin(s);
+        }
+    };
+
+    // deploy: default password; whole command under sudo; the script reads "s".
+    let r = session(
+        &c,
+        sudo_request(
+            "e-deploy",
+            &["id -u && cd /root && pwd && read -r x && echo \"lido=$x\""],
+            pipe,
+        ),
+        with_line(b"s\n"),
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    assert_eq!(r.text(), "0\n/root\nlido=s\n", "{r:?}");
+    clean(&r);
+
+    // ops with the extra (root's password, `rootpw`).
+    let r = session(
+        &c,
+        sudo_request("e-ops-extra", &["id", "-u"], pipe),
+        close_stdin,
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    assert_eq!(r.text(), "0\n");
+    clean(&r);
+
+    // ops without the extra: the SSH password is wrong for `rootpw`.
+    let r = session(&c, sudo_request("e-ops", &["id", "-u"], pipe), |_| {});
+    assert_ne!(r.end, Some(0), "{r:?}");
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("o sudo recusou a senha"),
+        "{r:?}"
+    );
+    assert!(!r.text().contains('0'), "{r:?}");
+    clean(&r);
+
+    // nopass (NOPASSWD): the input reaches the command, nothing is written before it.
+    let r = session(
+        &c,
+        sudo_request("e-nopass", &["id -u; cat"], pipe),
+        with_line(b"dados\n"),
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    assert_eq!(r.text(), "0\ndados\n", "{r:?}");
+    clean(&r);
+
+    // A plain `ward ssh` keeps working (no sudo).
+    let r = session(
+        &c,
+        ssh_request("e-deploy", &["id", "-un"], None, None),
+        close_stdin,
+    );
+    assert_eq!(r.end, Some(0), "{r:?}");
+    assert_eq!(r.text(), "deploy\n");
 }
