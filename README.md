@@ -35,6 +35,7 @@ Ward, com a credencial só no ambiente do processo filho:
 ward list
 ward run acme-pg-dev -- psql -tAc 'select count(*) from pedidos'
 ward ssh acme-ssh-chave-prod -- 'systemctl status nginx --no-pager'
+ward ssh --sudo acme-ssh-senha-stage -- systemctl restart nginx   # o Ward responde ao sudo
 ward login acme-wp-prod          # a extensão preenche e envia o formulário na aba
 ward playwright acme-wp-prod     # devolve uma sessão logada para o teste
 ```

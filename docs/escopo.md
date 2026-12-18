@@ -93,6 +93,7 @@ cofre não restringe comandos dentro do servidor, nem no banco, nem no painel.
 | `ward list [--json]` | Entradas que o agente pode ver: nome, tipo, grupo, ambiente, projeto, URL/host. As bloqueadas não aparecem |
 | `ward run <entrada> -- <cmd…>` | O **daemon** executa o comando com a credencial no ambiente do processo filho, nas variáveis do tipo. Devolve a saída mascarada e o código de saída |
 | `ward ssh <entrada> [cmd]` | Conecta no servidor (senha ou chave, salto) |
+| `ward ssh --sudo <entrada> -- <cmd>` | Roda o comando com `sudo` no servidor; o daemon responde ao prompt do sudo com o extra secreto `SUDO_PASSWORD` ou, sem ele, com a senha do SSH (pela entrada do filho, só depois do prompt e uma vez) |
 | `ward login <entrada>` | Pela extensão: confere o domínio da aba, preenche, envia o formulário e limpa os campos |
 | `ward playwright <entrada>` | Faz o login e entrega a sessão salva (storage state) para o teste. O Playwright é de primeira classe: o Claude usa bastante |
 

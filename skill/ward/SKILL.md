@@ -50,6 +50,7 @@ Ward. Veja "SSH com chave do `~/.ssh`" no fim.
 | `ward list [--json]` | ver as entradas que você pode usar |
 | `ward run <entrada> -- <comando> [args…]` | rodar um comando local com a credencial no ambiente |
 | `ward ssh <entrada> [--] <comando remoto…>` | rodar um comando no servidor da entrada (senha, chave e salto resolvidos pelo Ward) |
+| `ward ssh --sudo <entrada> -- <comando remoto…>` | rodar o comando com sudo no servidor; o Ward responde à senha do sudo |
 | `ward login <entrada>` | preencher e enviar o login na aba do Chrome, pela extensão |
 | `ward playwright <entrada>` | fazer o login e receber o caminho de um storage state para o Playwright |
 | `ward lock` | travar o cofre agora (quando o usuário pedir) |
@@ -131,6 +132,30 @@ printf 'ls\n' | ward ssh beta-sftp-dev         # sftp: comandos pela entrada pad
   padrão e pede a confirmação a mais; diga ao usuário quais comandos do sftp vão.
 - Para um banco atrás de SSH, use a entrada `database` com túnel (ex.: `acme-pg-tunel`)
   no `ward run`; o Ward abre o túnel e ajusta `PGHOST`/`PGPORT`/`DATABASE_URL`.
+
+#### `ward ssh --sudo`: comando com sudo no servidor
+
+```sh
+ward ssh --sudo acme-ssh-senha-stage -- systemctl restart nginx
+ward ssh --sudo acme-ssh-senha-stage -- 'cd /srv/app && ./deploy.sh'
+printf 's\n' | ward ssh --sudo acme-ssh-senha-stage -- ./script-que-pergunta.sh
+```
+
+- O comando inteiro roda com `sudo` no servidor. **Quem responde à senha do sudo é o
+  Ward**, por dentro: você nunca vê, digita nem passa a senha. Não escreva `sudo` no
+  comando, não use `sudo -S`, `echo … | sudo` nem `SUDO_ASKPASS`.
+- A senha usada é a do extra secreto `SUDO_PASSWORD` da entrada; sem ele, a própria
+  senha do SSH. Entrada com chave só funciona com o extra.
+- Exige um comando (nada de shell interativo) e não vale para sftp.
+- O que você mandar pela entrada padrão (ex.: o `s` de uma confirmação) chega ao
+  comando depois que o sudo aceitou a senha.
+- "o sudo recusou a senha da entrada": a senha guardada não serve para o sudo desse
+  servidor. Avise o usuário para criar ou corrigir o extra secreto `SUDO_PASSWORD` da
+  entrada no app; não tente de novo em seguida.
+- "o --sudo não vale para esta entrada": não é servidor, é servidor com chave sem o
+  extra, ou o extra `SUDO_PASSWORD` não está marcado como secreto. Avise o usuário.
+- Use só quando a tarefa pedir root. O nível da entrada vale igual (numa entrada "com
+  aprovação", a janela mostra o comando com `sudo` na frente).
 
 ### `ward login`
 
